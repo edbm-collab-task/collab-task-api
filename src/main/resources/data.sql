@@ -151,7 +151,7 @@ FROM (
              ('MANAGE_DIRECTIONS', 'Gérer les directions', 'ORGANISATION'),
              ('MANAGE_PROJECTS', 'Créer et gérer les projets', 'PROJETS'),
              ('MANAGE_PROJECT_CONTRIBUTORS', 'Gérer les contributeurs d''un projet', 'PROJETS'),
-             ('MANAGE_STATUSES', 'Gérer les statuts', 'AUTRES'),
+             ('MANAGE_STATUSES', 'Gérer les statuts', 'PROJETS'),
              ('VIEW_REPORTS', 'Consulter mes rapports et statistiques personnelles', 'RAPPORTS'),
              ('MANAGE_GLOBAL_REPORTS', 'Consulter et exporter les rapports globaux de la plateforme (tableau de bord super administrateur)', 'RAPPORTS'),
              ('MANAGE_TASKS', 'Créer et gérer les tâches', 'PROJETS'),
@@ -165,54 +165,46 @@ WHERE NOT EXISTS (
     WHERE permissions.name = permissions_to_insert.perm_name
 );
 
--- Rattrapage idempotent des descriptions : l'INSERT ci-dessus ne s'applique
--- qu'aux permissions encore absentes en base, la description d'une permission
--- existante ne serait donc jamais mise a jour.
-UPDATE permissions SET description = CASE name
-    WHEN 'VIEW_REPORTS' THEN 'Consulter mes rapports et statistiques personnelles'
-    WHEN 'MANAGE_GLOBAL_REPORTS' THEN 'Consulter et exporter les rapports globaux de la plateforme (tableau de bord super administrateur)'
-    ELSE description
-END
-WHERE name IN ('VIEW_REPORTS', 'MANAGE_GLOBAL_REPORTS');
-
--- Rattrapage idempotent des permissions déjà présentes en base.
--- Couvre deux cas : les lignes dont la colonne est NULL (colonne ajoutée a
--- posteriori) ET les lignes contenant une valeur hors énumération (ex. une
--- saisie manuelle 'PROJETSTS'). Ce second cas est bloquant : avec
--- @Enumerated(EnumType.STRING), Hibernate lève
--- IllegalArgumentException: No enum constant ... dès qu'il matérialise une
--- ligne dont la valeur n'existe pas dans PermissionCategoryType, ce qui fait
--- échouer le chargement de TOUT utilisateur porteur de la permission.
+-- Rattrapage idempotent des permissions déjà présentes en base, en une seule
+-- passe (l'INSERT ci-dessus ne s'applique qu'aux permissions absentes).
+-- Couvre trois cas :
+--   - les lignes dont la colonne est NULL (colonne ajoutée a posteriori) ;
+--   - les valeurs hors énumération (ex. 'PROJETSTS') : avec
+--     @Enumerated(EnumType.STRING), Hibernate lève IllegalArgumentException
+--     dès qu'il matérialise une telle ligne, ce qui fait échouer le chargement
+--     de TOUT utilisateur porteur de la permission ;
+--   - les realignements explicites, y compris quand l'ancienne valeur était
+--     valide : MANAGE_STATUSES -> PROJETS (AUTRES n'était pas rattrapé),
+--     MANAGE_COMMENTS / MANAGE_ATTACHMENTS -> COMMENTAIRE, et les descriptions
+--     des deux permissions de rapports.
 -- DOIT précéder l'ajout de la contrainte CHECK ci-dessous, sinon la création
--- de la contrainte échoue sur la ligne fautive et data.sql avorte.
-UPDATE permissions SET category_permission = CASE name
-     WHEN 'MANAGE_USERS' THEN 'UTILISATEURS'
-     WHEN 'MANAGE_ADMINS' THEN 'UTILISATEURS'
-     WHEN 'MANAGE_ROLES' THEN 'ORGANISATION'
-     WHEN 'MANAGE_DIRECTIONS' THEN 'ORGANISATION'
-     WHEN 'MANAGE_PROJECTS' THEN 'PROJETS'
-     WHEN 'MANAGE_PROJECT_CONTRIBUTORS' THEN 'PROJETS'
-     WHEN 'MANAGE_STATUSES' THEN 'AUTRES'
-     WHEN 'VIEW_REPORTS' THEN 'RAPPORTS'
-     WHEN 'MANAGE_GLOBAL_REPORTS' THEN 'RAPPORTS'
-     WHEN 'MANAGE_TASKS' THEN 'PROJETS'
-     WHEN 'MANAGE_COMMENTS' THEN 'COMMENTAIRE'
-     WHEN 'MANAGE_ATTACHMENTS' THEN 'COMMENTAIRE'
-     WHEN 'MANAGE_MESSAGES' THEN 'AUTRES'
-     ELSE 'AUTRES'
+-- de la contrainte échoue sur une ligne fautive et data.sql avorte.
+UPDATE permissions
+SET category_permission = CASE name
+        WHEN 'MANAGE_USERS' THEN 'UTILISATEURS'
+        WHEN 'MANAGE_ADMINS' THEN 'UTILISATEURS'
+        WHEN 'MANAGE_ROLES' THEN 'ORGANISATION'
+        WHEN 'MANAGE_DIRECTIONS' THEN 'ORGANISATION'
+        WHEN 'MANAGE_PROJECTS' THEN 'PROJETS'
+        WHEN 'MANAGE_PROJECT_CONTRIBUTORS' THEN 'PROJETS'
+        WHEN 'MANAGE_STATUSES' THEN 'PROJETS'
+        WHEN 'VIEW_REPORTS' THEN 'RAPPORTS'
+        WHEN 'MANAGE_GLOBAL_REPORTS' THEN 'RAPPORTS'
+        WHEN 'MANAGE_TASKS' THEN 'PROJETS'
+        WHEN 'MANAGE_COMMENTS' THEN 'COMMENTAIRE'
+        WHEN 'MANAGE_ATTACHMENTS' THEN 'COMMENTAIRE'
+        WHEN 'MANAGE_MESSAGES' THEN 'AUTRES'
+        ELSE 'AUTRES'
+    END,
+    description = CASE name
+        WHEN 'VIEW_REPORTS' THEN 'Consulter mes rapports et statistiques personnelles'
+        WHEN 'MANAGE_GLOBAL_REPORTS' THEN 'Consulter et exporter les rapports globaux de la plateforme (tableau de bord super administrateur)'
+        ELSE description
     END
 WHERE category_permission IS NULL
-   OR category_permission NOT IN ('UTILISATEURS', 'PROJETS', 'COMMENTAIRE', 'ORGANISATION', 'RAPPORTS', 'AUTRES');
-
--- Migration : MANAGE_COMMENTS et MANAGE_ATTACHMENTS rejoignent la catégorie
--- COMMENTAIRE. Les lignes déjà en base portaient 'PROJETS' et ne sont donc pas
--- rattrapées par l'UPDATE ci-dessus (leur valeur était valide). La contrainte
--- de catégorie ayant été retirée en début de section, l'écriture est autorisée.
--- Idempotent : ne s'applique que si la valeur diffère déjà de COMMENTAIRE.
-UPDATE permissions
-SET category_permission = 'COMMENTAIRE'
-WHERE name IN ('MANAGE_COMMENTS', 'MANAGE_ATTACHMENTS')
-  AND category_permission IS DISTINCT FROM 'COMMENTAIRE';
+   OR category_permission NOT IN ('UTILISATEURS', 'PROJETS', 'COMMENTAIRE', 'ORGANISATION', 'RAPPORTS', 'AUTRES')
+   OR name IN ('MANAGE_STATUSES', 'MANAGE_COMMENTS', 'MANAGE_ATTACHMENTS',
+               'VIEW_REPORTS', 'MANAGE_GLOBAL_REPORTS');
 
 -- Recrée la contrainte en autorisant la catégorie COMMENTAIRE.
 ALTER TABLE permissions ADD CONSTRAINT permissions_category_check
@@ -238,14 +230,17 @@ WHERE r.name = 'SUPER_ADMIN'
 -- =========================================================
 -- 5. Associer permissions de base au rôle ADMIN
 -- =========================================================
+-- MANAGE_DIRECTIONS est incluse : l'administrateur gère les directions
+-- organisationnelles (la section 13 lui accorde les actions SELECT/INSERT/
+-- DELETE sur ce module).
 
 INSERT INTO roles_permissions (roles_id, permission_id)
 SELECT r.roles_id, p.permission_id
 FROM roles r
 CROSS JOIN permissions p
 WHERE r.name = 'ADMIN'
-  AND p.name IN ('MANAGE_USERS', 'MANAGE_PROJECTS', 'VIEW_REPORTS',
-                 'MANAGE_TASKS', 'MANAGE_COMMENTS', 'MANAGE_ATTACHMENTS', 'MANAGE_MESSAGES')
+  AND p.name IN ('MANAGE_USERS', 'MANAGE_DIRECTIONS', 'MANAGE_PROJECTS', 'MANAGE_STATUSES',
+                 'VIEW_REPORTS', 'MANAGE_TASKS', 'MANAGE_COMMENTS', 'MANAGE_ATTACHMENTS', 'MANAGE_MESSAGES')
   AND NOT EXISTS (
       SELECT 1
       FROM roles_permissions rp
@@ -417,22 +412,6 @@ WHERE NOT EXISTS (
     FROM statuses
     WHERE statuses.name = statuses_to_insert.status_name
 );
-
--- =========================================================
--- 11. Vérification
--- =========================================================
-
-SELECT
-    u.users_id,
-    u.email,
-    u.firstname,
-    u.lastname,
-    u.is_active,
-    r.code_role AS role
-FROM users u
-LEFT JOIN users_roles ur ON ur.users_users_id = u.users_id
-LEFT JOIN roles r ON r.roles_id = ur.roles_roles_id
-WHERE u.email IN ('admin@edbm.com', 'superadmin@edbm.com');
 
 -- =========================================================
 -- 12. Référentiel des actions (table actions + jointure permissions_actions)
@@ -716,13 +695,9 @@ ON CONFLICT DO NOTHING;
 -- PermissionActionMaskInitializer le recalcule au demarrage.
 --
 -- ATTENTION : cette traduction n'est PAS idempotente (une seconde application
--- corromprait les masques). On la "gate" donc avec une table de marquage :
--- elle ne s'execute qu'une seule fois, a la premiere execution du script.
-
-CREATE TABLE IF NOT EXISTS app_migrations (
-    key        TEXT PRIMARY KEY,
-    applied_at TIMESTAMP NOT NULL DEFAULT now()
-);
+-- corromprait les masques). On la "gate" donc avec la table app_migrations
+-- creee a la section 16 : elle ne s'execute qu'une seule fois, a la premiere
+-- execution du script.
 
 UPDATE roles_permissions
 SET actions = (actions & 15) | ((actions & 224) >> 1)
@@ -825,3 +800,48 @@ ALTER TABLE roles ADD CONSTRAINT uk_roles_name UNIQUE (name);
 
 ALTER TABLE roles DROP CONSTRAINT IF EXISTS uk_roles_code_role;
 ALTER TABLE roles ADD CONSTRAINT uk_roles_code_role UNIQUE (code_role);
+
+-- =========================================================
+-- 21. Complément de droits USER / ADMIN
+-- =========================================================
+-- Accorde les modules supplémentaires avec leurs actions disponibles :
+--   - USER : projets (SELECT+INSERT+UPDATE+ARCHIVE = 71), statuts
+--     (SELECT+INSERT+DELETE = 11) et rapports personnels (SELECT+EXPORT = 18) ;
+--   - ADMIN : statuts (11 ; VIEW_REPORTS est déjà accordé à la section 5).
+-- Les masques sont exprimés avec les codes FINAUX : cette section est placée
+-- après la migration de realignement (section 17) et ne doit donc pas etre
+-- traduite une seconde fois.
+-- Idempotent : une association ou un masque déjà configuré via l'API n'est pas
+-- écrasé (seules les lignes avec actions NULL sont complétées).
+INSERT INTO roles_permissions (roles_id, permission_id, actions)
+SELECT r.roles_id, p.permission_id, grants.actions_mask
+FROM (
+          VALUES
+              ('USER',  'MANAGE_PROJECTS', 71),
+              ('USER',  'MANAGE_STATUSES', 11),
+              ('USER',  'VIEW_REPORTS',    18),
+              ('ADMIN', 'MANAGE_STATUSES', 11)
+      ) AS grants(role_name, perm_name, actions_mask)
+JOIN roles r ON r.name = grants.role_name
+JOIN permissions p ON p.name = grants.perm_name
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM roles_permissions rp
+    WHERE rp.roles_id = r.roles_id
+      AND rp.permission_id = p.permission_id
+);
+
+UPDATE roles_permissions rp
+SET actions = grants.actions_mask
+FROM roles r, permissions p, (
+          VALUES
+              ('USER',  'MANAGE_PROJECTS', 71),
+              ('USER',  'MANAGE_STATUSES', 11),
+              ('USER',  'VIEW_REPORTS',    18),
+              ('ADMIN', 'MANAGE_STATUSES', 11)
+      ) AS grants(role_name, perm_name, actions_mask)
+WHERE rp.roles_id = r.roles_id
+  AND rp.permission_id = p.permission_id
+  AND r.name = grants.role_name
+  AND p.name = grants.perm_name
+  AND rp.actions IS NULL;
